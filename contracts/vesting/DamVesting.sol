@@ -17,4 +17,10 @@ contract DamVesting is VestingWalletCliff {
     {
         category = category_;
     }
+
+    /// @dev Disabled: with no owner, release() would send to address(0) and revert forever,
+    /// freezing everything that has vested.
+    function renounceOwnership() public pure override {
+        revert("DamVesting: renounce disabled");
+    }
 }
