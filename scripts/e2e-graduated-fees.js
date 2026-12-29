@@ -4,13 +4,18 @@
  *
  *   npx hardhat run scripts/e2e-graduated-fees.js --network baseSepolia
  *
- * Needs ~45 of the quote token in the signer. Env: LAUNCHPAD (defaults to the candidate, then the
+ * Env: GRAD_RAISE, SHARES and SWAP size the agent (defaults need ~45 of the quote token in the
+ * signer; GRAD_RAISE=8 SHARES=145 SWAP=1 needs ~11). LAUNCHPAD (defaults to the candidate, then the
  * current launchpad, in deployments/<network>.json).
  */
 const { ethers, network } = require("hardhat");
 const d = require(`../deployments/${network.name}.json`);
 
 const ONE = 10n ** 18n;
+const env = (k, v) => ethers.parseUnits(process.env[k] || v, 18);
+const raise = env("GRAD_RAISE", "30");
+const swap = env("SWAP", "5");
+const shares = BigInt(process.env.SHARES || "430");
 const f = (v) => ethers.formatUnits(v, 18);
 const mined = async (tx) => (await tx).wait(2); // public RPCs lag a block behind
 const check = (ok, what) => { if (!ok) throw new Error(`FAILED: ${what}`); console.log(`ok  ${what}`); };
@@ -32,16 +37,16 @@ async function main() {
   const rc = await mined(lp.launch({
     name: "E2E Graduated Fees", symbol: "E2EFEE", supply: 1000n,
     basePrice: ONE / 20n, slope: ONE / 10000n, buyFeeBps: 100, sellFeeBps: 100,
-    graduationRaise: 30n * ONE, creator: me.address, feeRecipient: splitterAddr,
+    graduationRaise: raise, creator: me.address, feeRecipient: splitterAddr,
   }));
   const ev = rc.logs.map((l) => { try { return lp.interface.parseLog(l); } catch { return null; } }).find((e) => e?.name === "AgentLaunched");
   const curve = await ethers.getContractAt("AgentBondingCurve", ev.args.curve, me);
   const share = await ethers.getContractAt("IERC20", ev.args.token, me);
   console.log(`agent ${ev.args.agentId} · curve ${ev.args.curve} · splitter ${splitterAddr}`);
 
-  const max = ((await curve.getBuyCost(430n)) * 110n) / 100n;
+  const max = ((await curve.getBuyCost(shares)) * 110n) / 100n;
   await mined(quote.approve(ev.args.curve, max));
-  const buy = await mined(curve.buy(430n, max, deadline()));
+  const buy = await mined(curve.buy(shares, max, deadline()));
   check(await curve.graduated(), `curve graduated (${buy.hash})`);
 
   const amm = await ethers.getContractAt("AgentAMM", await curve.amm(), me);
@@ -57,10 +62,10 @@ async function main() {
   const fromCurve = await atSplitter();
   check(fromCurve > 0n, `fees from the curve: ${f(fromCurve)}`);
 
-  await mined(quote.approve(ammAddr, 5n * ONE));
-  const swapIn = await mined(amm.swapQuoteForShare(5n * ONE, 0n, deadline()));
+  await mined(quote.approve(ammAddr, swap));
+  const swapIn = await mined(amm.swapQuoteForShare(swap, 0n, deadline()));
   const afterBuy = await atSplitter();
-  check(afterBuy - fromCurve === (5n * ONE) / 100n, `buying with 5 pays exactly 1%: ${f(afterBuy - fromCurve)} (${swapIn.hash})`);
+  check(afterBuy - fromCurve === swap / 100n, `buying with ${f(swap)} pays exactly 1%: ${f(afterBuy - fromCurve)} (${swapIn.hash})`);
 
   const sell = 20n * ONE;
   const net = await amm.quoteForShare(sell);
