@@ -77,4 +77,44 @@ describe("AgentFeeSplitter — A's trading fees, agent 65 / platform 35", () => 
     await splitter.release(await usdc.getAddress());
     expect(await usdc.balanceOf(agent.address)).to.equal((fees * 6500n) / 10000n);
   });
+
+  it("keeps collecting after graduation: the pool pays the same splitter, 65/35", async () => {
+    const { owner, platform, agent, alice, usdc, splitter } = await fixture();
+    const split = await splitter.getAddress();
+    const launchpad = await (await ethers.getContractFactory("AgentLaunchpad"))
+      .deploy(owner.address, await usdc.getAddress(), platform.address);
+    await (await launchpad.launch({
+      name: "Apumail", symbol: "APU", supply: 1_000_000n, basePrice: 50_000n,
+      slope: 100n, buyFeeBps: 100n, sellFeeBps: 100n, graduationRaise: 50_000_000n,
+      creator: agent.address, feeRecipient: split,
+    })).wait();
+    const launch = await launchpad.getLaunch(0);
+    const curve = await ethers.getContractAt("AgentBondingCurve", launch.curve);
+    await usdc.mint(alice.address, USDC(10_000));
+    await usdc.connect(alice).approve(launch.curve, ethers.MaxUint256);
+    await curve.connect(alice).buy(1000n, ethers.MaxUint256, DL);
+    expect(await curve.graduated()).to.equal(true);
+    await splitter.release(await usdc.getAddress()); // clear the curve's own fees
+
+    const amm = await ethers.getContractAt("AgentAMM", await curve.amm());
+    expect(await amm.feeRecipient()).to.equal(split);
+    expect(await amm.buyFeeBps()).to.equal(await curve.buyFeeBps());
+    expect(await amm.sellFeeBps()).to.equal(await curve.sellFeeBps());
+    const share = await ethers.getContractAt("AgentShareToken", await curve.shareToken());
+    await usdc.connect(alice).approve(await amm.getAddress(), ethers.MaxUint256);
+    await share.connect(alice).approve(await amm.getAddress(), ethers.MaxUint256);
+
+    await amm.connect(alice).swapQuoteForShare(USDC(10), 0n, DL);
+    const buyFee = await usdc.balanceOf(split);
+    expect(buyFee).to.equal(USDC(0.1));
+    await amm.connect(alice).swapShareForQuote(100n * 10n ** 18n, 0n, DL);
+    const fees = await usdc.balanceOf(split);
+    expect(fees).to.be.gt(buyFee);
+
+    const [a0, p0] = [await usdc.balanceOf(agent.address), await usdc.balanceOf(platform.address)];
+    await splitter.release(await usdc.getAddress());
+    const toAgent = (fees * 6500n) / 10000n;
+    expect((await usdc.balanceOf(agent.address)) - a0).to.equal(toAgent);
+    expect((await usdc.balanceOf(platform.address)) - p0).to.equal(fees - toAgent);
+  });
 });

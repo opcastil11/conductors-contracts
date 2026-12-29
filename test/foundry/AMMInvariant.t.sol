@@ -49,6 +49,7 @@ contract AMMInvariant is Test {
     MockUSDC usdc;
     AMMHandler handler;
 
+    address constant FEE_TO = address(0xFEE);
     uint256 k0;
     uint256 liq0;
 
@@ -56,7 +57,7 @@ contract AMMInvariant is Test {
         usdc = new MockUSDC();
         share = new AgentShareToken("A", "A", 1_000_000_000e18, address(this), 18);
 
-        amm = new AgentAMM(address(share), address(usdc));
+        amm = new AgentAMM(address(share), address(usdc), 100, 100, FEE_TO);
         // seed a healthy pool
         usdc.mint(address(this), 1_000_000e6);
         share.approve(address(amm), type(uint256).max);
@@ -80,10 +81,41 @@ contract AMMInvariant is Test {
         assertLe(amm.quoteReserve(), usdc.balanceOf(address(amm)), "quote reserve > balance");
     }
 
-    /// Swaps only ever grow k (0.3% fee); with no liquidity removed, k never drops below the seed.
+    /// Swaps never shrink k (fees leave the pool, rounding stays in it); with no liquidity removed, k never drops below the seed.
     function invariant_kNeverDecreases() public view {
         uint256 k = amm.shareReserve() * amm.quoteReserve();
         assertGe(k, k0, "k dropped below seed");
+    }
+
+    /// Every quote token is in the pool's reserve, with the fee recipient, with the trader or donated:
+    /// fees are paid out in full, never taken from the reserve twice.
+    function invariant_feesNeverComeFromReserves() public view {
+        uint256 pooled = usdc.balanceOf(address(amm));
+        assertEq(pooled + usdc.balanceOf(FEE_TO) + usdc.balanceOf(address(handler)) + usdc.balanceOf(address(this)),
+            usdc.totalSupply(), "quote leaked");
+        assertGe(pooled, amm.quoteReserve(), "fee paid from reserve");
+    }
+
+    /// Quotes are exactly what a swap executes, in both directions.
+    function testFuzz_quoteMatchesSwap(uint256 amt, bool buy) public {
+        if (buy) {
+            amt = bound(amt, 1e3, 400_000e6);
+            uint256 q = amm.shareForQuote(amt);
+            assertEq(amm.swapQuoteForShare(amt, q, block.timestamp), q);
+            assertEq(usdc.balanceOf(FEE_TO), amt / 100);
+        } else {
+            amt = bound(amt, 1e13, 100_000_000e18);
+            uint256 q = amm.quoteForShare(amt);
+            assertEq(amm.swapShareForQuote(amt, q, block.timestamp), q);
+        }
+        assertGe(amm.shareReserve() * amm.quoteReserve(), k0);
+    }
+
+    /// Splitting a trade or going back and forth never beats the fee.
+    function testFuzz_roundTripLoses(uint256 amt) public {
+        amt = bound(amt, 1e3, 400_000e6);
+        uint256 got = amm.swapQuoteForShare(amt, 0, block.timestamp);
+        assertLt(amm.swapShareForQuote(got, 0, block.timestamp), amt);
     }
 
     /// Swaps and donations mint/burn no LP.

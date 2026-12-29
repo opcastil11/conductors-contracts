@@ -52,6 +52,7 @@ flowchart LR
     L["AgentLaunchpad<br/><code>launch()</code>"] --> T["AgentShareToken (A)<br/>fixed supply"]
     L --> C["AgentBondingCurve<br/>buy / sell in DOBX"]
     C -- "raised ≥ graduationRaise" --> M["AgentAMM<br/>x·y = k, LP locked"]
+    M -- "trading fees" --> F
     C -- "trading fees" --> F["AgentFeeSplitter<br/>65% agent · 35% platform"]
 
     L -- "<code>deployController()</code>" --> K["AgentController<br/>immutable, ownerless"]
@@ -76,10 +77,10 @@ flowchart LR
 | [`AgentLaunchpad`](contracts/AgentLaunchpad.sol) | Factory and registry. `launch()` deploys an agent's A token and curve; `deployController()` attaches the A→B crossing. Gated and pausable. |
 | [`AgentShareToken`](contracts/AgentShareToken.sol) | Fixed-supply ERC-20 for one agent's A. No owner, no mint after launch; holder-burnable. |
 | [`AgentBondingCurve`](contracts/AgentBondingCurve.sol) | Linear curve priced per whole share in DOBX. Graduates into the AMM at `graduationRaise`; `redeemForConversion()` is callable only by the bound controller. |
-| [`AgentAMM`](contracts/AgentAMM.sol) | Constant-product AMM for A ↔ DOBX with explicit reserves (donation-proof). |
+| [`AgentAMM`](contracts/AgentAMM.sol) | Constant-product AMM for A ↔ DOBX with explicit reserves (donation-proof). Charges the curve's buy/sell fee in DOBX, paid straight to the same fee recipient; nothing is retained in the pool. |
 | [`AgentController`](contracts/AgentController.sol) | The crossing. Immutable and ownerless: snapshots supply at `activate()`, enforces a grace period and KYC, converts A → B, routes released reserve to the capex sink, vests the creator's retained B. |
 | [`AgentControllerFactory`](contracts/AgentControllerFactory.sol) | Holds the controller's creation code so the launchpad stays under the 24 KB limit. Stateless. |
-| [`AgentFeeSplitter`](contracts/AgentFeeSplitter.sol) | Fee recipient of a curve. Splits trading fees between the agent's wallet, which pays for its own compute, and the platform. Default 65 / 35; the agent's share is never below 50%. |
+| [`AgentFeeSplitter`](contracts/AgentFeeSplitter.sol) | Fee recipient of a curve and of the AMM it graduates into. Splits trading fees between the agent's wallet, which pays for its own compute, and the platform. Default 65 / 35; the agent's share is never below 50%. |
 | [`KycRegistry`](contracts/KycRegistry.sol) | On-chain mirror of DobProtocol's KYC. Consulted only at the crossing; trading A stays permissionless. |
 | [`OperatorStake`](contracts/OperatorStake.sol) | Operator bond with cooldown-delayed withdrawals, slashable on proven under-reporting of revenue. |
 

@@ -172,25 +172,83 @@ describe("Graduation → AMM (audit fixes)", () => {
   });
 });
 
-describe("AgentAMM — standalone invariants", () => {
-  it("charges the 0.3% fee (k grows) and pulls only the matched pair", async () => {
-    const [, lp, trader] = await ethers.getSigners();
+describe("AgentAMM — trading fee after graduation", () => {
+  // A pool seeded 100,000 A / 100,000 USDC, with its fee recipient separate from everyone else.
+  async function pool(buyBps = 100n, sellBps = 100n) {
+    const [, lp, trader, feeTo] = await ethers.getSigners();
     const usdc = await (await ethers.getContractFactory("MockUSDC")).deploy();
     const share = await (await ethers.getContractFactory("AgentShareToken"))
       .deploy("T", "T", 1_000_000n * WAD, lp.address, 18);
     const amm = await (await ethers.getContractFactory("AgentAMM"))
-      .deploy(await share.getAddress(), await usdc.getAddress());
-
+      .deploy(await share.getAddress(), await usdc.getAddress(), buyBps, sellBps, feeTo.address);
     await usdc.mint(lp.address, USDC(200_000));
-    await share.connect(lp).approve(await amm.getAddress(), 200_000n * WAD);
-    await usdc.connect(lp).approve(await amm.getAddress(), USDC(200_000));
+    await usdc.mint(trader.address, USDC(10_000));
+    await share.connect(lp).transfer(trader.address, 10_000n * WAD);
+    for (const u of [lp, trader]) {
+      await share.connect(u).approve(await amm.getAddress(), ethers.MaxUint256);
+      await usdc.connect(u).approve(await amm.getAddress(), ethers.MaxUint256);
+    }
     await amm.connect(lp).addLiquidity(100_000n * WAD, USDC(100_000), 0n, 0n, DL);
+    const state = async () => ({
+      s: await amm.shareReserve(), q: await amm.quoteReserve(),
+      fee: await usdc.balanceOf(feeTo.address),
+      tq: await usdc.balanceOf(trader.address), ts: await share.balanceOf(trader.address),
+    });
+    return { usdc, share, amm, trader, feeTo, lp, state };
+  }
 
-    const kBefore = (await amm.shareReserve()) * (await amm.quoteReserve());
-    await usdc.mint(trader.address, USDC(1_000));
-    await usdc.connect(trader).approve(await amm.getAddress(), USDC(1_000));
-    await amm.connect(trader).swapQuoteForShare(USDC(1_000), 0n, DL);
-    const kAfter = (await amm.shareReserve()) * (await amm.quoteReserve());
-    expect(kAfter).to.be.gte(kBefore);
+  it("buy: 1% of what is paid goes to the recipient, the rest trades at x*y=k", async () => {
+    const { amm, usdc, trader, state } = await pool();
+    const a = await state();
+    const quoted = await amm.shareForQuote(USDC(1_000));
+    await expect(amm.connect(trader).swapQuoteForShare(USDC(1_000), quoted + 1n, DL)).to.be.revertedWith("slippage");
+    await expect(amm.connect(trader).swapQuoteForShare(USDC(1_000), quoted, DL))
+      .to.emit(amm, "FeePaid").withArgs(trader.address, USDC(10));
+    const b = await state();
+    expect(b.fee - a.fee).to.equal(USDC(10));
+    expect(a.tq - b.tq).to.equal(USDC(1_000));
+    expect(b.ts - a.ts).to.equal(quoted);
+    expect(quoted).to.equal((USDC(990) * a.s) / (a.q + USDC(990)));
+    expect(b.q - a.q).to.equal(USDC(990));
+    expect(b.s * b.q).to.be.gte(a.s * a.q);
+    expect(await usdc.balanceOf(await amm.getAddress())).to.equal(b.q); // no fee left behind
+  });
+
+  it("sell: 1% of the proceeds goes to the recipient, in the quote token", async () => {
+    const { amm, usdc, share, trader, feeTo, state } = await pool();
+    const a = await state();
+    const shareIn = 1_000n * WAD;
+    const quoted = await amm.quoteForShare(shareIn);
+    const gross = (shareIn * a.q) / (a.s + shareIn);
+    const fee = gross / 100n;
+    await expect(amm.connect(trader).swapShareForQuote(shareIn, quoted + 1n, DL)).to.be.revertedWith("slippage");
+    await expect(amm.connect(trader).swapShareForQuote(shareIn, quoted, DL))
+      .to.emit(amm, "FeePaid").withArgs(trader.address, fee);
+    const b = await state();
+    expect(b.fee - a.fee).to.equal(fee);
+    expect(b.tq - a.tq).to.equal(quoted);
+    expect(quoted).to.equal(gross - fee);
+    expect(a.q - b.q).to.equal(gross);
+    expect(b.s * b.q).to.be.gte(a.s * a.q);
+    expect(await share.balanceOf(feeTo.address)).to.equal(0n);
+    expect(await usdc.balanceOf(await amm.getAddress())).to.equal(b.q);
+  });
+
+  it("each side uses its own rate, and zero fees pay nothing", async () => {
+    const one = await pool(200n, 0n);
+    await one.amm.connect(one.trader).swapQuoteForShare(USDC(100), 0n, DL);
+    expect((await one.state()).fee).to.equal(USDC(2));
+    await expect(one.amm.connect(one.trader).swapShareForQuote(WAD, 0n, DL)).to.not.emit(one.amm, "FeePaid");
+    expect((await one.state()).fee).to.equal(USDC(2));
+  });
+
+  it("refuses a fee above the curve's cap or a missing recipient", async () => {
+    const { amm, share, usdc, feeTo } = await pool();
+    const F = await ethers.getContractFactory("AgentAMM");
+    const [s, q] = [await share.getAddress(), await usdc.getAddress()];
+    await expect(F.deploy(s, q, 1001n, 0n, feeTo.address)).to.be.revertedWith("fee too high");
+    await expect(F.deploy(s, q, 0n, 1001n, feeTo.address)).to.be.revertedWith("fee too high");
+    await expect(F.deploy(s, q, 100n, 100n, ethers.ZeroAddress)).to.be.revertedWith("bad recipient");
+    expect(await amm.buyFeeBps()).to.equal(100n);
   });
 });

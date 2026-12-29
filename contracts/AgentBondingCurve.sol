@@ -246,7 +246,9 @@ contract AgentBondingCurve is ReentrancyGuard {
         uint256 seedBase = seedWhole * SHARE_UNIT;
         uint256 leftoverBase = (remainingWhole - seedWhole) * SHARE_UNIT;
 
-        AgentAMM pool = new AgentAMM(address(shareToken), address(quoteToken));
+        AgentAMM pool = new AgentAMM(
+            address(shareToken), address(quoteToken), buyFeeBps, sellFeeBps, feeRecipient
+        );
         amm = pool;
 
         shareToken.forceApprove(address(pool), seedBase);

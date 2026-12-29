@@ -8,8 +8,14 @@ import "@openzeppelin/contracts/utils/math/SafeCast.sol";
 
 /**
  * @title AgentAMM
- * @notice Constant-product AMM (x*y=k, 0.3% fee) for one agent's shares against the quote
- *         token (DAM, 18 dp). Post-graduation continuous market for Product A.
+ * @notice Constant-product AMM (x*y=k) for one agent's shares against the quote token (DAM,
+ *         18 dp). Post-graduation continuous market for Product A.
+ *
+ * Fees: the curve's own buy/sell fee carries on after graduation, to the same recipient (the
+ * agent's {AgentFeeSplitter}). It is always charged in the quote token and leaves the pool in the
+ * same transaction: a buy pays it out of `quoteIn`, a sell out of the quote it would receive. It
+ * is the whole trading cost: nothing is retained for liquidity providers, so k only grows by
+ * rounding.
  *
  * Security-hardened vs the initial draft (audit fixes):
  *  - **Explicit reserves** (not balanceOf): swaps/liquidity update `shareReserve`/`quoteReserve`
@@ -34,13 +40,18 @@ contract AgentAMM is ReentrancyGuard {
     uint256 public totalLiquidity;
     mapping(address => uint256) public liquidityBalance;
 
-    uint256 private constant FEE_NUM = 997; // 0.3% fee
-    uint256 private constant FEE_DEN = 1000;
+    uint256 public immutable buyFeeBps;
+    uint256 public immutable sellFeeBps;
+    address public immutable feeRecipient;
+
     uint256 private constant MIN_LIQUIDITY = 1000; // locked forever on first mint
 
     event LiquidityAdded(address indexed provider, uint256 shareAmount, uint256 quoteAmount, uint256 liquidity);
     event LiquidityRemoved(address indexed provider, uint256 shareAmount, uint256 quoteAmount, uint256 liquidity);
     event Swap(address indexed user, address tokenIn, uint256 amountIn, uint256 amountOut);
+    /// @notice Trading fee of one swap, in the quote token. `Swap` amounts are what the user paid
+    ///         and received, i.e. fee included on a buy and already deducted on a sell.
+    event FeePaid(address indexed user, uint256 fee);
 
     // Time-weighted A per LP unit (1e18-scaled), accumulated with the state BEFORE each change, so
     // that a swap in this block contributes nothing until time passes. Read by the A→B crossing,
@@ -80,11 +91,22 @@ contract AgentAMM is ReentrancyGuard {
         _;
     }
 
-    constructor(address _shareToken, address _quoteToken) {
+    constructor(
+        address _shareToken,
+        address _quoteToken,
+        uint256 _buyFeeBps,
+        uint256 _sellFeeBps,
+        address _feeRecipient
+    ) {
         require(_shareToken != address(0) && _quoteToken != address(0), "zero addr");
         require(_shareToken != _quoteToken, "same token");
+        require(_feeRecipient != address(0) && _feeRecipient != address(this), "bad recipient");
+        require(_buyFeeBps <= 1000 && _sellFeeBps <= 1000, "fee too high"); // same cap as the curve
         shareToken = IERC20(_shareToken);
         quoteToken = IERC20(_quoteToken);
+        buyFeeBps = _buyFeeBps;
+        sellFeeBps = _sellFeeBps;
+        feeRecipient = _feeRecipient;
     }
 
     // ─── Liquidity ────────────────────────────────────────────────────────────
@@ -171,13 +193,15 @@ contract AgentAMM is ReentrancyGuard {
         returns (uint256 quoteOut)
     {
         require(shareIn > 0, "in>0");
-        quoteOut = _getAmountOut(shareIn, shareReserve, quoteReserve);
+        uint256 fee;
+        (quoteOut, fee) = _sellQuote(shareIn);
         require(quoteOut >= minQuoteOut && quoteOut > 0, "slippage");
 
         shareToken.safeTransferFrom(msg.sender, address(this), shareIn);
         shareReserve += shareIn;
-        quoteReserve -= quoteOut;
+        quoteReserve -= quoteOut + fee;
         quoteToken.safeTransfer(msg.sender, quoteOut);
+        _payFee(fee);
 
         emit Swap(msg.sender, address(shareToken), shareIn, quoteOut);
     }
@@ -190,13 +214,15 @@ contract AgentAMM is ReentrancyGuard {
         returns (uint256 shareOut)
     {
         require(quoteIn > 0, "in>0");
-        shareOut = _getAmountOut(quoteIn, quoteReserve, shareReserve);
+        uint256 fee;
+        (shareOut, fee) = _buyQuote(quoteIn);
         require(shareOut >= minShareOut && shareOut > 0, "slippage");
 
         quoteToken.safeTransferFrom(msg.sender, address(this), quoteIn);
-        quoteReserve += quoteIn;
+        quoteReserve += quoteIn - fee;
         shareReserve -= shareOut;
         shareToken.safeTransfer(msg.sender, shareOut);
+        _payFee(fee);
 
         emit Swap(msg.sender, address(quoteToken), quoteIn, shareOut);
     }
@@ -253,24 +279,39 @@ contract AgentAMM is ReentrancyGuard {
         return (aPerLpCumulativeNow() - cum) / (block.timestamp - from);
     }
 
-    function getAmountOut(uint256 amountIn, uint256 reserveIn, uint256 reserveOut) external pure returns (uint256) {
-        return _getAmountOut(amountIn, reserveIn, reserveOut);
+    /// @notice Quote received for selling `shareIn`, fee already deducted.
+    function quoteForShare(uint256 shareIn) external view returns (uint256 quoteOut) {
+        (quoteOut, ) = _sellQuote(shareIn);
     }
 
-    function quoteForShare(uint256 shareIn) external view returns (uint256) {
-        return _getAmountOut(shareIn, shareReserve, quoteReserve);
-    }
-
-    function shareForQuote(uint256 quoteIn) external view returns (uint256) {
-        return _getAmountOut(quoteIn, quoteReserve, shareReserve);
+    /// @notice Shares received for spending `quoteIn`, fee included in `quoteIn`.
+    function shareForQuote(uint256 quoteIn) external view returns (uint256 shareOut) {
+        (shareOut, ) = _buyQuote(quoteIn);
     }
 
     // ─── Internal ─────────────────────────────────────────────────────────────
 
+    function _buyQuote(uint256 quoteIn) internal view returns (uint256 shareOut, uint256 fee) {
+        fee = (quoteIn * buyFeeBps) / 10_000;
+        shareOut = _getAmountOut(quoteIn - fee, quoteReserve, shareReserve);
+    }
+
+    function _sellQuote(uint256 shareIn) internal view returns (uint256 quoteOut, uint256 fee) {
+        uint256 gross = _getAmountOut(shareIn, shareReserve, quoteReserve);
+        fee = (gross * sellFeeBps) / 10_000;
+        quoteOut = gross - fee;
+    }
+
+    function _payFee(uint256 fee) internal {
+        if (fee == 0) return;
+        quoteToken.safeTransfer(feeRecipient, fee);
+        emit FeePaid(msg.sender, fee);
+    }
+
+    /// @dev Fee-free x*y=k, rounded down so that k never decreases.
     function _getAmountOut(uint256 amountIn, uint256 reserveIn, uint256 reserveOut) internal pure returns (uint256) {
         require(reserveIn > 0 && reserveOut > 0, "no liquidity");
-        uint256 amountInWithFee = amountIn * FEE_NUM;
-        return (amountInWithFee * reserveOut) / ((reserveIn * FEE_DEN) + amountInWithFee);
+        return (amountIn * reserveOut) / (reserveIn + amountIn);
     }
 
     function _sqrt(uint256 x) internal pure returns (uint256 y) {
